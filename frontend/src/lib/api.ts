@@ -234,7 +234,9 @@ export async function fetchFloorDefaults(
     floor_count: floorCount,
     floors,
     warnings: Array.isArray(data.warnings) ? data.warnings : [],
-    max_recommended_floors: data.max_recommended_floors,
+    ...(data.max_recommended_floors === undefined
+      ? {}
+      : { max_recommended_floors: data.max_recommended_floors }),
   };
 }
 
