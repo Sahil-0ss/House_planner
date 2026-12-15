@@ -1,5 +1,5 @@
 {
-  "name": "house-planner-frontend",
+  "name": "frontend",
   "private": true,
   "sideEffects": false,
   "type": "module",
