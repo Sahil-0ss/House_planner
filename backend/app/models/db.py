@@ -40,6 +40,8 @@ class ProjectRecord(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     plot_json: Mapped[str] = mapped_column(Text, nullable=False)
+    floor_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    floors_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     counts_json: Mapped[str] = mapped_column(Text, nullable=False)
     generated_plan_ids_json: Mapped[str] = mapped_column(Text, nullable=False)
     selected_plan_id: Mapped[str | None] = mapped_column(String(128), nullable=True)

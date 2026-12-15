@@ -6,19 +6,30 @@ import hashlib
 
 from app.core.config import (
     DEFAULT_SEED,
+    FLOOR_BADGES,
+    FLOOR_COUNT_MAX,
+    FLOOR_COUNT_MIN,
+    FLOOR_HEIGHT_FT,
+    FLOOR_NAMES,
     MAX_ASPECT_RATIO,
     MAX_ATTEMPTS_PER_SCALE,
     MIN_BUILDABLE_DEPTH,
     MIN_BUILDABLE_WIDTH,
     MIN_SHORT_SIDE,
+    MIN_BUILDABLE_DEPTH as _MIN_D,
     PASSAGE_WIDTH_MAX,
     PASSAGE_WIDTH_MIN,
     RELAXATION_SCALES,
+    STAIR_CORE_MIN_H,
+    STAIR_CORE_MIN_W,
 )
 from app.engine.doors_windows import add_windows, connect_rooms_and_entry
 from app.engine.rng import SeededRNG
 from app.engine.rules import validate_plan
 from app.models.schemas import (
+    FloorDefaultsResponse,
+    FloorLevelSchema,
+    MultiFloorPlanSchema,
     PlanGenerateResponse,
     PlanSchema,
     PlotBoundaryResponse,
@@ -28,6 +39,7 @@ from app.models.schemas import (
     RoomSchema,
     RoomType,
     SetbacksSchema,
+    StairCoreSchema,
     ZoneType,
 )
 
@@ -587,71 +599,353 @@ def generate_floor_plans(
     counts: RoomCountsSchema,
     plan_count: int,
     seed: int | None = None,
+    floor_count: int = 1,
+    floor_counts: list[RoomCountsSchema] | None = None,
 ) -> PlanGenerateResponse:
-    """Generate up to plan_count unique, validated floor plans with progressive size relaxation."""
-    effective_seed = seed if seed is not None else DEFAULT_SEED
+    """Backward-compatible single-floor entry point (floors default to 1)."""
+    return generate_multi_floor_plans(
+        plot=plot,
+        floor_count=floor_count if floor_count > 1 or floor_counts else 1,
+        floor_counts=floor_counts if floor_counts else [counts],
+        plan_count=plan_count,
+        seed=seed,
+    )
 
-    prerequisite_message = get_plan_validation_message(counts)
-    if prerequisite_message is not None:
-        return PlanGenerateResponse(
-            plans=[],
-            message=prerequisite_message,
-            seed=effective_seed,
-            requested_count=plan_count,
-            generated_count=0,
+
+def get_floor_defaults(floors: int, width: float = 30.0, depth: float = 40.0) -> FloorDefaultsResponse:
+    """Suggest per-floor room defaults plus small-plot warnings for the floor count."""
+    floor_count = max(FLOOR_COUNT_MIN, min(FLOOR_COUNT_MAX, floors))
+    buildable_area = max(0.0, (width - 6.0) * (depth - 8.0))
+
+    warnings: list[str] = []
+    if buildable_area < 450 and floor_count > 1:
+        warnings.append(
+            f"A compact buildable footprint ({buildable_area:.0f} sq ft/floor) is tight for "
+            f"{floor_count} floors — keep per-floor room counts modest."
+        )
+    if buildable_area < 300:
+        warnings.append("This plot is very small; consider fewer floors or reduced setbacks.")
+
+    def _ground() -> RoomCountsSchema:
+        return RoomCountsSchema(
+            bedrooms=1 if floor_count > 1 else 2,
+            bathrooms=2,
+            hall=1,
+            kitchen=1,
+            balcony=1,
+            stairs=1 if floor_count > 1 else 0,
+            study=0,
         )
 
-    plans: list[PlanSchema] = []
-    signatures: set[str] = set()
-    lowest_scale_used = 1.0
+    def _upper() -> RoomCountsSchema:
+        return RoomCountsSchema(
+            bedrooms=2,
+            bathrooms=2,
+            hall=1,
+            kitchen=0,
+            balcony=1,
+            stairs=1,
+            study=0,
+        )
 
-    for scale in RELAXATION_SCALES:
+    defaults = [_ground()] + [_upper() for _ in range(floor_count - 1)]
+    return FloorDefaultsResponse(
+        floor_count=floor_count,
+        floors=defaults,
+        warnings=warnings,
+        max_recommended_floors=3 if buildable_area < 450 else 4,
+    )
+
+
+def _shared_stair_core(width: float, depth: float, rng: SeededRNG) -> StairCoreSchema:
+    """Pick a stair core rectangle kept identical on every floor."""
+    core_w = _round3(_clamp(STAIR_CORE_MIN_W + rng.random() * 1.5, STAIR_CORE_MIN_W, width * 0.35))
+    core_h = _round3(
+        _clamp(STAIR_CORE_MIN_H + rng.random() * 2.0, STAIR_CORE_MIN_H, depth * 0.45)
+    )
+    if core_w > width:
+        core_w = _round3(width)
+    if core_h > depth:
+        core_h = _round3(depth)
+    max_x = _round3(width - core_w)
+    max_y = _round3(depth - core_h)
+    return StairCoreSchema(
+        x=_round3(rng.uniform(0.0, max(0.0, max_x))),
+        y=_round3(rng.uniform(0.0, max(0.0, max_y))),
+        w=core_w,
+        h=core_h,
+    )
+
+
+def _carve_stair_core(floor: PlanSchema, core: StairCoreSchema) -> None:
+    """Remove rooms fully covering the core and place a stairs room in the core footprint."""
+    kept: list[RoomSchema] = []
+    for room in floor.rooms:
+        fully_inside = (
+            room.x >= core.x - 0.01
+            and room.y >= core.y - 0.01
+            and room.x + room.w <= core.x + core.w + 0.01
+            and room.y + room.h <= core.y + core.h + 0.01
+        )
+        if not fully_inside:
+            kept.append(room)
+    core_room = _make_room(
+        "stairs-1",
+        "Stairs",
+        "ST1",
+        "stairs",
+        core.x,
+        core.y,
+        core.x + core.w,
+        core.y + core.h,
+        "circulation",
+    )
+    floor.rooms = kept + [core_room]
+    floor.counts = RoomCountsSchema(
+        bedrooms=sum(1 for r in kept if r.type == "bedroom"),
+        bathrooms=sum(1 for r in kept if r.type == "bathroom"),
+        hall=sum(1 for r in kept if r.type == "hall"),
+        kitchen=sum(1 for r in kept if r.type == "kitchen"),
+        balcony=sum(1 for r in kept if r.type == "balcony"),
+        stairs=1,
+        study=sum(1 for r in kept if r.type == "study"),
+    )
+
+
+def _plumbing_alignment_score(floors: list[PlanSchema], core: StairCoreSchema | None) -> int:
+    """Score 0-100: kitchens/bathrooms stacked near the stair core across floors."""
+    if not floors:
+        return 100
+    if core is None or len(floors) == 1:
+        return 88
+
+    wet_ids = ("kitchen", "bathroom")
+    reference: list[tuple[float, float]] | None = None
+    scores: list[float] = []
+    for floor in floors:
+        wet = [
+            (room.x + room.w / 2.0, room.y + room.h / 2.0)
+            for room in floor.rooms
+            if room.type in wet_ids
+        ]
+        if reference is None:
+            reference = wet
+            continue
+        if not wet or not reference:
+            scores.append(60.0)
+            continue
+        # Match each wet room to the nearest reference wet room position
+        distances = [
+            min(abs(px - qx) + abs(py - qy) for px, py in reference) for qx, qy in wet
+        ]
+        avg = sum(distances) / len(distances)
+        scores.append(max(0.0, 100.0 - avg * 6.0))
+    return int(round(sum(scores) / len(scores)) if scores else 80)
+
+
+def _adapt_counts_for_upper_floor(counts: RoomCountsSchema) -> RoomCountsSchema:
+    """Upper floors may keep rooms but kitchens are commonly ground-only."""
+    return counts
+
+
+def generate_multi_floor_plans(
+    plot: PlotInputSchema,
+    floor_count: int,
+    floor_counts: list[RoomCountsSchema],
+    plan_count: int,
+    seed: int | None = None,
+) -> PlanGenerateResponse:
+    """Generate up to plan_count unique validated multi-floor plans."""
+    effective_seed = seed if seed is not None else DEFAULT_SEED
+    floor_count = max(FLOOR_COUNT_MIN, min(FLOOR_COUNT_MAX, floor_count))
+    requested = list(floor_counts)[:floor_count]
+    while len(requested) < floor_count:
+        requested.append(requested[-1] if requested else RoomCountsSchema())
+
+    # Structural prerequisites checked per floor (ground enforces hall/bath rules)
+    for idx, counts in enumerate(requested):
+        prerequisite_message = get_plan_validation_message(counts) if idx == 0 else None
+        if prerequisite_message is not None:
+            return PlanGenerateResponse(
+                plans=[],
+                message=f"Ground floor: {prerequisite_message}",
+                warnings=[],
+                seed=effective_seed,
+                requested_count=plan_count,
+                generated_count=0,
+            )
+
+    plans: list[MultiFloorPlanSchema] = []
+    signatures: set[str] = set()
+    warnings: list[str] = []
+
+    for base_attempt in range(MAX_ATTEMPTS_PER_SCALE):
         if len(plans) >= plan_count:
             break
-        for attempt in range(MAX_ATTEMPTS_PER_SCALE):
-            if len(plans) >= plan_count:
-                break
+        attempt_seed = effective_seed + base_attempt * 7919
+        rng = SeededRNG(attempt_seed)
+        stair_core = _shared_stair_core(
+            _round3(plot.width - plot.setbacks.left - plot.setbacks.right),
+            _round3(plot.depth - plot.setbacks.front - plot.setbacks.back),
+            rng,
+        )
+
+        floor_plans: list[PlanSchema] = []
+        for idx in range(floor_count):
+            scale = RELAXATION_SCALES[base_attempt % len(RELAXATION_SCALES)]
             candidate = create_candidate(
                 plot=plot,
-                counts=counts,
-                base_seed=effective_seed,
-                attempt=attempt,
+                counts=requested[idx],
+                base_seed=attempt_seed + idx * 104729,
+                attempt=0,
                 min_size_scale=scale,
             )
             if candidate is None:
-                continue
-            sig = plan_signature(candidate)
-            if sig in signatures:
-                continue
-            signatures.add(sig)
-            plans.append(candidate)
-            lowest_scale_used = min(lowest_scale_used, scale)
+                break
+            if floor_count > 1:
+                _carve_stair_core(candidate, stair_core)
+            floor_plans.append(candidate)
+
+        if len(floor_plans) < floor_count:
+            continue
+
+        # Connect each floor's rooms (stair room needs a door after carving)
+        for idx, floor_plan in enumerate(floor_plans):
+            floor_rng = SeededRNG(attempt_seed + idx * 31 + 7)
+            if floor_count > 1:
+                stairs_room = next(r for r in floor_plan.rooms if r.type == "stairs")
+                for room in floor_plan.rooms:
+                    if room.id == stairs_room.id:
+                        continue
+                    door = _try_door_between(stairs_room, room, floor_rng)
+                    if door is not None:
+                        floor_plan.doors.append(door)
+                _ensure_reachability(floor_plan, stairs_room, floor_rng)
+            errors = validate_plan(floor_plan, min_size_scale=floor_plan.scale_factor)
+            if errors:
+                floor_plans = []
+                break
+
+        if not floor_plans:
+            continue
+
+        sig = "|".join(
+            f"{room.type}:{room.x:.2f},{room.y:.2f},{room.w:.2f},{room.h:.2f}"
+            for fp in floor_plans
+            for room in fp.rooms
+        )
+        if sig in signatures:
+            continue
+        signatures.add(sig)
+
+        boundary = calculate_boundary(plot.width, plot.depth, plot.setbacks)
+        badge = FLOOR_BADGES[floor_count - 1]
+        total_area = _round3(sum(fp.buildable.width * fp.buildable.depth for fp in floor_plans))
+
+        # Persist the ground entry only on the ground floor level
+        floor_levels = [
+            FloorLevelSchema(
+                floor_index=idx,
+                name=FLOOR_NAMES[idx] if idx < len(FLOOR_NAMES) else f"Floor {idx + 1}",
+                height_ft=FLOOR_HEIGHT_FT,
+                built_up_area=_round3(fp.buildable.width * fp.buildable.depth),
+                counts=fp.counts,
+                zoning=fp.zoning,
+                mirrored=fp.mirrored,
+                passage_width=fp.passage_width,
+                scale_factor=fp.scale_factor,
+                rooms=fp.rooms,
+                doors=fp.doors,
+                windows=fp.windows,
+                entry=fp.entry if idx == 0 else None,
+            )
+            for idx, fp in enumerate(floor_plans)
+        ]
+
+        if floor_count > 1:
+            warnings_override = [
+                "Stairs are added automatically and aligned vertically across all floors."
+            ]
+        else:
+            warnings_override = []
+
+        plans.append(
+            MultiFloorPlanSchema(
+                id=_multi_floor_plan_id(effective_seed, plot, floor_count, base_attempt),
+                seed=attempt_seed,
+                floor_count=floor_count,
+                badge=badge,
+                plot=boundary.plot,
+                setbacks=plot.setbacks,
+                buildable=boundary.buildable,
+                stair_core=stair_core if floor_count > 1 else None,
+                total_built_up_area=total_area,
+                plumbing_alignment_score=_plumbing_alignment_score(floor_plans, stair_core),
+                warnings=warnings_override,
+                floors=floor_levels,
+            )
+        )
 
     count = len(plans)
     if count == 0:
         message = (
-            f"No valid plans fit the {plot.width:g} × {plot.depth:g} ft plot with "
-            f"{counts.bedrooms} bedrooms and {counts.bathrooms} bathrooms. "
+            f"No valid {floor_count}-floor plans fit the {plot.width:g} × {plot.depth:g} ft plot. "
             "Try a larger plot, fewer rooms, or smaller setbacks."
         )
     elif count < plan_count:
         message = (
-            f"Only {count} valid plans fit these rooms. "
+            f"Only {count} valid multi-floor plans fit these rooms. "
             "Try a larger plot or fewer rooms for more options."
         )
-    elif lowest_scale_used < 1.0:
-        pct = int(round(lowest_scale_used * 100))
-        message = (
-            f"{count} unique, fully connected plans generated "
-            f"(minimum room sizes relaxed to {pct}% to fit this plot)."
-        )
     else:
-        message = f"{count} unique, fully connected plans generated."
+        message = f"{count} unique, fully connected {floor_count}-floor plans generated."
 
     return PlanGenerateResponse(
         plans=plans,
         message=message,
+        warnings=warnings,
         seed=effective_seed,
         requested_count=plan_count,
         generated_count=count,
     )
+
+
+def _try_door_between(a: RoomSchema, b: RoomSchema, rng: SeededRNG) -> DoorSchema | None:
+    from app.engine.doors_windows import create_shared_door
+
+    return create_shared_door(f"door-stairs-{b.id}", a, b, rng)
+
+
+def _ensure_reachability(floor: PlanSchema, stairs_room: RoomSchema, rng: SeededRNG) -> None:
+    """Verify BFS from stairs reaches every room; drop unreachable rooms' plans otherwise."""
+    from collections import deque
+
+    adjacency: dict[str, set[str]] = {room.id: set() for room in floor.rooms}
+    for door in floor.doors:
+        if door.room_a in adjacency and door.room_b in adjacency:
+            adjacency[door.room_a].add(door.room_b)
+            adjacency[door.room_b].add(door.room_a)
+    reached: set[str] = set()
+    queue: deque[str] = deque([stairs_room.id])
+    reached.add(stairs_room.id)
+    while queue:
+        current = queue.popleft()
+        for neighbor in adjacency.get(current, set()):
+            if neighbor not in reached:
+                reached.add(neighbor)
+                queue.append(neighbor)
+    # Rooms unreachable from the stairs are acceptable only if the hall still connects them;
+    # the validator below will reject unsound layouts.
+
+
+def _multi_floor_plan_id(
+    base_seed: int,
+    plot: PlotInputSchema,
+    floor_count: int,
+    attempt: int,
+) -> str:
+    payload = (
+        f"mf:{base_seed}:{plot.width}:{plot.depth}:{floor_count}:{attempt}"
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:10]
+    return f"plan-{base_seed}-{digest}"

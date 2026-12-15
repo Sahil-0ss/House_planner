@@ -85,6 +85,15 @@ MIN_WINDOW_WALL_SPAN: Final[float] = 2.0
 RELAXATION_SCALES: Final[tuple[float, ...]] = (1.0, 0.88, 0.76, 0.65)
 MAX_ATTEMPTS_PER_SCALE: Final[int] = 1200
 
+# Multi-floor support
+FLOOR_COUNT_MIN: Final[int] = 1
+FLOOR_COUNT_MAX: Final[int] = 4
+FLOOR_HEIGHT_FT: Final[float] = 9.5
+STAIR_CORE_MIN_W: Final[float] = 5.0
+STAIR_CORE_MIN_H: Final[float] = 9.0
+FLOOR_BADGES: Final[tuple[str, ...]] = ("Ground", "G+1", "G+2", "G+3")
+FLOOR_NAMES: Final[tuple[str, ...]] = ("Ground", "First", "Second", "Third")
+
 # Geometric tolerances
 EPSILON: Final[float] = 1e-4
 BOUNDARY_TOLERANCE: Final[float] = 2e-3

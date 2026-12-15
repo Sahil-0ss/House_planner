@@ -21,10 +21,13 @@ router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 
 def _to_project_response(record: ProjectRecord) -> ProjectResponse:
+    floors_payload = json.loads(record.floors_json) if getattr(record, "floors_json", None) else []
     return ProjectResponse(
         id=record.id,
         name=record.name,
         plot=PlotInputSchema.model_validate_json(record.plot_json),
+        floor_count=getattr(record, "floor_count", None) or len(floors_payload) or 1,
+        floors=[RoomCountsSchema.model_validate(f) for f in floors_payload],
         counts=RoomCountsSchema.model_validate_json(record.counts_json),
         generated_plan_ids=json.loads(record.generated_plan_ids_json),
         selected_plan_id=record.selected_plan_id,
@@ -48,6 +51,8 @@ def save_project(
             id=project_id,
             name=payload.name,
             plot_json=payload.plot.model_dump_json(),
+            floor_count=payload.floor_count,
+            floors_json=json.dumps([f.model_dump() for f in payload.floors]),
             counts_json=payload.counts.model_dump_json(),
             generated_plan_ids_json=json.dumps(payload.generated_plan_ids),
             selected_plan_id=payload.selected_plan_id,
@@ -58,6 +63,8 @@ def save_project(
     else:
         existing.name = payload.name
         existing.plot_json = payload.plot.model_dump_json()
+        existing.floor_count = payload.floor_count
+        existing.floors_json = json.dumps([f.model_dump() for f in payload.floors])
         existing.counts_json = payload.counts.model_dump_json()
         existing.generated_plan_ids_json = json.dumps(payload.generated_plan_ids)
         existing.selected_plan_id = payload.selected_plan_id

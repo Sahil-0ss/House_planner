@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.plans import router as plans_router
+from app.api.plans import floors_router, router as plans_router
 from app.api.plot import router as plot_router
 from app.api.projects import router as projects_router
 from app.core.config import CORS_ORIGINS
@@ -37,6 +37,7 @@ app.add_middleware(
 )
 
 app.include_router(plot_router)
+app.include_router(floors_router)
 app.include_router(plans_router)
 app.include_router(projects_router)
 

@@ -108,12 +108,16 @@ class PlotInputSchema(PlotBoundaryRequest):
 
 
 class RoomCountsSchema(BaseModel):
-    """Requested room counts for floor plan generation."""
+    """Requested room counts for one floor.
 
-    bedrooms: int = Field(..., ge=1, le=6)
-    bathrooms: int = Field(..., ge=1, le=6)
+    Minimums are relaxed to 0 because upper floors may omit bedrooms,
+    bathrooms, and kitchens entirely.
+    """
+
+    bedrooms: int = Field(..., ge=0, le=6)
+    bathrooms: int = Field(..., ge=0, le=6)
     hall: int = Field(..., ge=0, le=2)
-    kitchen: int = Field(..., ge=1, le=2)
+    kitchen: int = Field(..., ge=0, le=2)
     balcony: int = Field(..., ge=0, le=3)
     stairs: int = Field(..., ge=0, le=1)
     study: int = Field(..., ge=0, le=2)
@@ -123,7 +127,9 @@ class PlanGenerateRequest(BaseModel):
     """Request body for POST /api/plans/generate."""
 
     plot: PlotInputSchema
-    counts: RoomCountsSchema
+    floor_count: int = Field(default=1, ge=1, le=4)
+    floors: list[RoomCountsSchema] = Field(default_factory=list)
+    counts: RoomCountsSchema | None = None
     plan_count: int = Field(default=PLAN_COUNT_MIN, ge=PLAN_COUNT_MIN, le=PLAN_COUNT_MAX)
     seed: int | None = Field(default=None, ge=0, le=2_147_483_647)
 
@@ -186,7 +192,7 @@ class EntrySchema(BaseModel):
 
 
 class PlanSchema(BaseModel):
-    """Complete generated floor plan payload."""
+    """One generated floor layout (used internally per floor and for validation)."""
 
     id: str
     seed: int
@@ -204,11 +210,56 @@ class PlanSchema(BaseModel):
     entry: EntrySchema
 
 
+class StairCoreSchema(BaseModel):
+    """Shared stair core rectangle in buildable-area coordinates (feet)."""
+
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+class FloorLevelSchema(BaseModel):
+    """One level of a multi-floor plan."""
+
+    floor_index: int
+    name: str
+    height_ft: float
+    built_up_area: float
+    counts: RoomCountsSchema
+    zoning: Literal["horizontal", "vertical"]
+    mirrored: bool
+    passage_width: float
+    scale_factor: float
+    rooms: list[RoomSchema]
+    doors: list[DoorSchema]
+    windows: list[WindowSchema]
+    entry: EntrySchema | None = None
+
+
+class MultiFloorPlanSchema(BaseModel):
+    """Complete generated multi-floor plan payload."""
+
+    id: str
+    seed: int
+    floor_count: int
+    badge: str
+    plot: RectangleSchema
+    setbacks: SetbacksSchema
+    buildable: RectangleSchema
+    stair_core: StairCoreSchema | None = None
+    total_built_up_area: float
+    plumbing_alignment_score: int
+    warnings: list[str] = Field(default_factory=list)
+    floors: list[FloorLevelSchema]
+
+
 class PlanGenerateResponse(BaseModel):
     """Response payload for POST /api/plans/generate."""
 
-    plans: list[PlanSchema]
+    plans: list[MultiFloorPlanSchema]
     message: str
+    warnings: list[str] = Field(default_factory=list)
     seed: int
     requested_count: int
     generated_count: int
@@ -220,6 +271,8 @@ class ProjectCreateRequest(BaseModel):
     id: str | None = None
     name: str = Field(default="My First Home", min_length=1, max_length=120)
     plot: PlotInputSchema
+    floor_count: int = Field(default=1, ge=1, le=4)
+    floors: list[RoomCountsSchema] = Field(default_factory=list)
     counts: RoomCountsSchema
     generated_plan_ids: list[str] = Field(default_factory=list)
     selected_plan_id: str | None = None
@@ -231,6 +284,8 @@ class ProjectResponse(BaseModel):
     id: str
     name: str
     plot: PlotInputSchema
+    floor_count: int
+    floors: list[RoomCountsSchema]
     counts: RoomCountsSchema
     generated_plan_ids: list[str]
     selected_plan_id: str | None
